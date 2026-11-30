@@ -22,10 +22,8 @@
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
-	
-	<!-- These keys are REQUIRED for the screen cast discovery to work later -->
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>DROIDCAST needs local network access to find and connect to your Android device.</string>
+	<string>DroidCast needs local network access to find and connect to your Android device.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_droidcast._tcp</string>
