@@ -1,5 +1,4 @@
 name: Build DROIDCAST IPA
-
 on:
   workflow_dispatch:
   push:
@@ -8,7 +7,6 @@ on:
 jobs:
   build:
     runs-on: macos-15
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,6 +26,8 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             build
 
       - name: Package unsigned IPA
