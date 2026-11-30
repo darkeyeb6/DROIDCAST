@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [ 'android/**' ] # Only run when android files change
 
 jobs:
   build:
@@ -16,7 +15,11 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17' # AGP 8.x requires JDK 17[reference:5]
+          java-version: '17'
+
+      # This official action correctly handles the Gradle wrapper and caching
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Make Gradle wrapper executable
         run: chmod +x android/gradlew
