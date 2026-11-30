@@ -10,29 +10,47 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import android.view.Surface
+import java.io.DataOutputStream
+import java.net.ServerSocket
+import java.net.Socket
 
 class ScreenCastService : Service() {
 
     private val TAG = "ScreenCastService"
-    private val NOTIFICATION_ID = 1
-    private val SERVICE_TYPE = "_droidcast._tcp"
     private val PORT = 8080
+    private val SERVICE_TYPE = "_droidcast._tcp"
 
     private var mediaProjection: MediaProjection? = null
     private var mediaCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private lateinit var nsdManager: NsdManager
+    private var multicastLock: WifiManager.MulticastLock? = null
+    
+    private var serverSocket: ServerSocket? = null
+    private var clientSocket: Socket? = null
+    private var isStreaming = false
+
+    override fun onCreate() {
+        super.onCreate()
+        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
+        
+        // Fix for Android dropping the mDNS broadcast
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        multicastLock = wifiManager.createMulticastLock("droidcast_lock").apply {
+            setReferenceCounted(true)
+            acquire()
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
-        val notification = createNotification()
-        startForeground(NOTIFICATION_ID, notification)
+        startForeground(1, createNotification())
 
-        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
         registerService()
 
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
@@ -42,14 +60,32 @@ class ScreenCastService : Service() {
         mediaProjection = projectionManager.getMediaProjection(resultCode, data!!)
 
         startScreenCapture()
+        startTcpServer()
+
         return START_STICKY
     }
 
+    private fun startTcpServer() {
+        Thread {
+            try {
+                serverSocket = ServerSocket(PORT)
+                Log.d(TAG, "TCP Server started on port $PORT. Waiting for iPhone...")
+                
+                while (serverSocket?.isClosed == false) {
+                    clientSocket = serverSocket?.accept()
+                    Log.d(TAG, "iPhone connected!")
+                    streamVideo(clientSocket!!)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "TCP Server error: ${e.message}")
+            }
+        }.start()
+    }
+
     private fun startScreenCapture() {
-        // 1. Set up MediaCodec for H.264 encoding
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000) // 2 Mbps
         format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
@@ -58,17 +94,44 @@ class ScreenCastService : Service() {
         inputSurface = mediaCodec?.createInputSurface()
         mediaCodec?.start()
 
-        // 2. Create a VirtualDisplay that mirrors the screen to the encoder's input surface
         mediaProjection?.createVirtualDisplay(
             "DroidCastScreen",
             1280, 720, resources.displayMetrics.densityDpi,
             android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             inputSurface, null, null
         )
-        
-        // Note: You would now have a thread that reads the encoded H.264 NAL units from MediaCodec's output buffers
-        // and sends them over a TCP socket. That logic would go in a separate class.
-        Log.d(TAG, "Screen capture and encoding started.")
+    }
+
+    private fun streamVideo(socket: Socket) {
+        isStreaming = true
+        val outputStream = DataOutputStream(socket.getOutputStream())
+        val bufferInfo = MediaCodec.BufferInfo()
+
+        try {
+            while (isStreaming) {
+                val outputBufferId = mediaCodec?.dequeueOutputBuffer(bufferInfo, 10000) ?: -1
+                if (outputBufferId != null && outputBufferId >= 0) {
+                    val encodedData = mediaCodec?.getOutputBuffer(outputBufferId)
+                    if (encodedData != null) {
+                        // Convert ByteBuffer to ByteArray
+                        val bytes = ByteArray(bufferInfo.size)
+                        encodedData.position(bufferInfo.offset)
+                        encodedData.get(bytes)
+                        encodedData.position(bufferInfo.offset)
+
+                        // Send length of the frame, then the frame itself
+                        outputStream.writeInt(bufferInfo.size)
+                        outputStream.write(bytes)
+                        outputStream.flush()
+
+                        mediaCodec?.releaseOutputBuffer(outputBufferId, false)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Streaming stopped: ${e.message}")
+            isStreaming = false
+        }
     }
 
     private fun registerService() {
@@ -79,40 +142,38 @@ class ScreenCastService : Service() {
         }
         
         nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(NsdServiceInfo: NsdServiceInfo) {
-                Log.d(TAG, "Service registered: ${NsdServiceInfo.serviceName}")
-            }
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                Log.e(TAG, "Registration failed: $errorCode")
-            }
+            override fun onServiceRegistered(info: NsdServiceInfo) { Log.d(TAG, "mDNS Active: ${info.serviceName}") }
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) { Log.e(TAG, "mDNS Failed: $errorCode") }
             override fun onServiceUnregistered(arg0: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
         })
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val serviceChannel = NotificationChannel("ScreenCastChannel", "Screen Cast Service",
-                NotificationManager.IMPORTANCE_DEFAULT)
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(serviceChannel)
+            val serviceChannel = NotificationChannel("ScreenCastChannel", "DroidCast Service", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(serviceChannel)
         }
     }
 
     private fun createNotification(): Notification {
         return Notification.Builder(this, "ScreenCastChannel")
-            .setContentTitle("DroidCast is Active")
-            .setContentText("Your screen is being shared.")
+            .setContentTitle("DroidCast Active")
+            .setContentText("Waiting for iPhone connection...")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .build()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        isStreaming = false
+        clientSocket?.close()
+        serverSocket?.close()
         mediaCodec?.stop()
         mediaCodec?.release()
         mediaProjection?.stop()
-        nsdManager.unregisterService(null) // Proper cleanup would be better
+        multicastLock?.release()
+        nsdManager.unregisterService(null)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
